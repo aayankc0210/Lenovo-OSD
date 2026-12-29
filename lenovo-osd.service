@@ -1,0 +1,12 @@
+[Unit]
+Description=LenovoOSD hardware toggle notifications
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/lenovo-osd run
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
