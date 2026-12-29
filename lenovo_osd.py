@@ -15,6 +15,7 @@ import sys
 import time
 from pathlib import Path
 
+__version__ = "1.1.0"
 POLL_INTERVAL = 0.25
 CONFIG_PATH = (
     Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
@@ -22,10 +23,18 @@ CONFIG_PATH = (
     / "config.json"
 )
 
-FEATURES = ("fn_lock", "camera", "rgb", "capslock", "numlock")
+FEATURES = (
+    "fn_lock",
+    "camera",
+    "rgb",
+    "capslock",
+    "numlock",
+    "conservation",
+)
 
 DEFAULT_CONFIG = {
     "enabled": {f: True for f in FEATURES},
+    # RGB keys send raw hex scan codes (0x120-0x125) instead of real keycodes
     "rgb_modes": {
         "0x120": "RGB Mode 1",
         "0x121": "RGB Mode 2",
@@ -44,15 +53,17 @@ DEFAULT_CONFIG = {
         "caps_off": "keyboard-caps-disabled",
         "num_on": "input-num-on",
         "num_off": "object-unlocked",
+        "conservation_on": "battery-good",
+        "conservation_off": "battery-good-charging",
     },
 }
 
-# Kernel ioctl & evdev constants
-VIDIOC_G_CTRL = 0xC008561B     # read a V4L2 control value
-V4L2_CID_PRIVACY = 0x009A0910  # hardware camera e-shutter control
+# Linux ioctl and input_event constants (64-bit)
+VIDIOC_G_CTRL = 0xC008561B     # V4L2 ioctl to query a camera control
+V4L2_CID_PRIVACY = 0x009A0910  # hardware camera e-shutter control ID
 EV_MSC = 0x04
 MSC_SCAN = 0x04
-EVENT_FMT = "llHHi"            # 64-bit struct input_event (24 bytes)
+EVENT_FMT = "llHHi"            # struct input_event: sec, usec, type, code, value
 EVENT_SIZE = struct.calcsize(EVENT_FMT)
 
 IS_KDE = "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
@@ -111,21 +122,34 @@ def show_osd(icon: str, text: str) -> None:
     subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def find_fn_lock_path() -> str | None:
-    matches = glob.glob("/sys/bus/platform/drivers/ideapad_acpi/*/fn_lock")
+def find_ideapad_sysfs(attr: str) -> str | None:
+    matches = glob.glob(f"/sys/bus/platform/drivers/ideapad_acpi/*/{attr}")
     return matches[0] if matches else None
 
 
-def read_int(path: str | None) -> int | None:
+def read_text(path: str | None) -> str | None:
     if not path:
         return None
     try:
-        return int(Path(path).read_text().strip())
-    except (OSError, ValueError):
+        return Path(path).read_text().strip()
+    except OSError:
         return None
 
 
-def read_camera_privacy(device: str = "/dev/video0") -> int | None:
+def read_int(path: str | None) -> int | None:
+    val = read_text(path)
+    if val is None:
+        return None
+    try:
+        return int(val)
+    except ValueError:
+        return None
+
+
+def read_camera_privacy(device: str | None) -> int | None:
+    # Query the camera shutter via ioctl directly instead of spawning v4l2-ctl
+    if not device:
+        return None
     try:
         with open(device, "rb") as fd:
             buf = struct.pack("Ii", V4L2_CID_PRIVACY, 0)
@@ -133,6 +157,14 @@ def read_camera_privacy(device: str = "/dev/video0") -> int | None:
             return val
     except OSError:
         return None
+
+
+def find_camera_device() -> str | None:
+    """Find the first /dev/video* device that exposes V4L2_CID_PRIVACY."""
+    for dev in sorted(glob.glob("/dev/video*")):
+        if read_camera_privacy(dev) is not None:
+            return dev
+    return None
 
 
 def read_led(kind: str) -> int | None:
@@ -143,6 +175,7 @@ def read_led(kind: str) -> int | None:
 
 
 def find_button_devices() -> list[str]:
+    # Match by name and open all matching nodes since event numbers can swap on reboot
     devices = []
     for path in sorted(glob.glob("/sys/class/input/event*/device/name")):
         try:
@@ -182,17 +215,22 @@ def run_daemon() -> None:
         except OSError:
             pass
 
-    fn_path = find_fn_lock_path()
+    fn_path = find_ideapad_sysfs("fn_lock")
+    cons_path = find_ideapad_sysfs("conservation_mode")
+    cam_dev = find_camera_device()
+
     last = {
         "fn": read_int(fn_path),
-        "cam": read_camera_privacy(),
+        "cam": read_camera_privacy(cam_dev),
         "caps": read_led("capslock"),
         "num": read_led("numlock"),
+        "cons": read_int(cons_path),
     }
 
     last_poll = time.monotonic()
     try:
         while running:
+            # Wait up to 0.1s for instant RGB key events, then fall through to poll
             for key, _ in sel.select(timeout=0.1):
                 try:
                     data = os.read(key.fd, EVENT_SIZE * 16)
@@ -216,6 +254,7 @@ def run_daemon() -> None:
                 continue
             last_poll = now
 
+            # Reload config.json if it was changed via the CLI or edited manually
             try:
                 mtime = CONFIG_PATH.stat().st_mtime
                 if mtime != cfg_mtime:
@@ -231,12 +270,15 @@ def run_daemon() -> None:
             checks = [
                 ("fn", "fn_lock", read_int(fn_path),
                  icons["fn_on"], "Fn Lock: ON", icons["fn_off"], "Fn Lock: OFF"),
-                ("cam", "camera", read_camera_privacy(),
+                ("cam", "camera", read_camera_privacy(cam_dev),
                  icons["cam_closed"], "Camera Shutter: CLOSED", icons["cam_open"], "Camera Shutter: OPEN"),
                 ("caps", "capslock", read_led("capslock"),
                  icons["caps_on"], "Caps Lock: ON", icons["caps_off"], "Caps Lock: OFF"),
                 ("num", "numlock", read_led("numlock"),
                  icons["num_on"], "Num Lock: ON", icons["num_off"], "Num Lock: OFF"),
+                ("cons", "conservation", read_int(cons_path),
+                 icons["conservation_on"], "Battery Conservation: ON",
+                 icons["conservation_off"], "Battery Conservation: OFF"),
             ]
 
             for key, feat, val, on_icon, on_text, off_icon, off_text in checks:
@@ -252,25 +294,28 @@ def run_daemon() -> None:
 
 def cmd_status() -> None:
     cfg = load_config()
-    fn = read_int(find_fn_lock_path())
-    cam = read_camera_privacy()
+    fn = read_int(find_ideapad_sysfs("fn_lock"))
+    cons = read_int(find_ideapad_sysfs("conservation_mode"))
+    cam_dev = find_camera_device()
+    cam = read_camera_privacy(cam_dev)
     caps = read_led("capslock")
     num = read_led("numlock")
 
     hw = {
         "fn_lock": "ON" if fn else ("OFF" if fn == 0 else "N/A"),
-        "camera": "CLOSED" if cam else ("OPEN" if cam == 0 else "N/A"),
+        "camera": f"{'CLOSED' if cam else 'OPEN'} ({cam_dev})" if cam is not None else "N/A",
         "rgb": f"{len(find_button_devices())} device(s)",
         "capslock": "ON" if caps else ("OFF" if caps == 0 else "N/A"),
         "numlock": "ON" if num else ("OFF" if num == 0 else "N/A"),
+        "conservation": "ON" if cons else ("OFF" if cons == 0 else "N/A"),
     }
 
     print(f"Config: {CONFIG_PATH}\n")
-    print(f"{'Feature':<12} {'OSD':<10} {'Hardware'}")
-    print("-" * 38)
+    print(f"{'Feature':<15} {'OSD':<10} {'Hardware'}")
+    print("-" * 46)
     for feat in FEATURES:
         state = "enabled" if cfg["enabled"].get(feat, True) else "disabled"
-        print(f"{feat:<12} {state:<10} {hw[feat]}")
+        print(f"{feat:<15} {state:<10} {hw[feat]}")
 
 
 def cmd_set(targets: list[str], action: str) -> None:
@@ -295,9 +340,9 @@ def cmd_test(feature: str) -> None:
         "rgb": (icons["rgb"], "RGB Mode 1"),
         "capslock": (icons["caps_on"], "Caps Lock: ON"),
         "numlock": (icons["num_on"], "Num Lock: ON"),
+        "conservation": (icons["conservation_on"], "Battery Conservation: ON"),
     }
-    icon, text = samples[feature]
-    show_osd(icon, text)
+    show_osd(*samples[feature])
 
 
 def main() -> None:
@@ -305,6 +350,7 @@ def main() -> None:
         prog="lenovo-osd",
         description="OSD daemon and CLI for Lenovo laptop hardware toggles.",
     )
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="cmd")
     sub.add_parser("run", help="run the background daemon")
     sub.add_parser("status", help="show config and live hardware states")
